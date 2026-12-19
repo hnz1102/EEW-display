@@ -211,15 +211,70 @@ fn announce_new(q: &Quake) {
     info!("[QUAKE] showing new earthquake on MAP: M{:.1} {}", q.mag, q.name);
 }
 
-/// Switch the TFT to the MAP page, framing the EEW epicenter.
+// ─── Automatic KMONI → MAP ────────────────────────────────────────────────────
+//
+// An EEW or a 震度速報 puts the TFT on the KMONI page. When the epicenter
+// report then arrives, the TFT moves on to the MAP page to show it — but not
+// before MAP_AFTER_ORIGIN_SECS after the origin time, so the shaking on the
+// monitor stays in view for at least that long (an early report waits).
+// Any button the user presses on the page (PAGE, replay) cancels this.
+
+/// The KMONI page was put up by an EEW / 震度速報, not by the user.
+static AUTO_KMONI: AtomicBool = AtomicBool::new(false);
+/// Epicenter report waiting for its time to go to the MAP: (quake, unix due).
+static PENDING_MAP: Mutex<Option<(Quake, u64)>> = Mutex::new(None);
+const MAP_AFTER_ORIGIN_SECS: i64 = 3 * 60;
+
+/// Put the TFT on the KMONI page for an alert. Coming from another page it
+/// starts live; if the user is already there (perhaps replaying) it is left be.
+fn auto_kmoni() {
+    if crate::display::current_page() != crate::display::PAGE_KMONI {
+        crate::display::set_page(crate::display::PAGE_KMONI);
+        crate::kmoni::go_live();
+    }
+    AUTO_KMONI.store(true, Ordering::Relaxed);
+}
+
+/// The user took over the TFT (a button): no automatic page change.
+pub fn clear_auto_kmoni() {
+    AUTO_KMONI.store(false, Ordering::Relaxed);
+    *PENDING_MAP.lock().unwrap() = None;
+}
+
+/// An epicenter report for the automatic KMONI page: show it on the MAP at once
+/// if MAP_AFTER_ORIGIN_SECS have passed since the origin time, else later.
+/// Returns false if the KMONI page is not ours (handle as usual).
+fn auto_map(q: &Quake) -> bool {
+    if !AUTO_KMONI.load(Ordering::Relaxed)
+        || crate::display::current_page() != crate::display::PAGE_KMONI {
+        return false;
+    }
+    let due = jst_to_unix(&q.time).map(|t| (t + MAP_AFTER_ORIGIN_SECS).max(0) as u64).unwrap_or(0);
+    if now_secs() >= due {
+        show_on_map(q);
+    } else {
+        info!("[QUAKE] epicenter report: MAP in {} s", due - now_secs());
+        *PENDING_MAP.lock().unwrap() = Some((q.clone(), due));
+    }
+    true
+}
+
+fn show_on_map(q: &Quake) {
+    AUTO_KMONI.store(false, Ordering::Relaxed);
+    crate::display::set_page(crate::display::PAGE_MAP);
+    announce_new(q);
+}
+
+/// Switch the TFT to the 強震モニタ page (live shaking and the P/S wave
+/// fronts), and frame the EEW epicenter on the MAP page for when it is opened.
 fn focus_eew(e: &Eew) {
+    auto_kmoni();
     let (clat, clon, zoom) = eew_view(e);
     if clat.is_nan() { return; }
     *FOCUS.lock().unwrap() = Some((clat, clon));
     AUTO_FOCUS.store(true, Ordering::Relaxed);
     crate::map_display::set_zoom(zoom);
     crate::map_display::reset_last_pos();
-    crate::display::set_page(crate::display::PAGE_MAP);
 }
 
 // ─── Active EEW (緊急地震速報・警報) ──────────────────────────────────────────
@@ -348,7 +403,7 @@ fn merge_pushed(body: &[u8]) {
     // A re-issue of a known event (correction) only updates the list.
     if is_new {
         crate::voice::speak_new(&q);
-        announce_new(&q);
+        if !auto_map(&q) { announce_new(&q); }
     }
 }
 
@@ -417,7 +472,7 @@ fn handle_eew(body: &[u8], last_id: &mut String) {
         crate::voice::speak_eew(&eew);
     }
 
-    // Show it on the TFT map, framed on the forecast epicenter.
+    // Show the 強震モニタ on the TFT (the map is framed on the forecast epicenter).
     focus_eew(&eew);
     *EEW.lock().unwrap() = Some(eew);
     EEW_VERSION.fetch_add(1, Ordering::Relaxed);
@@ -523,6 +578,11 @@ fn handle_prompt(body: &[u8]) {
     *PROMPT.lock().unwrap() = Some(prompt.clone());
     NEWQ_VERSION.fetch_add(1, Ordering::Relaxed); // wakes and redraws the TFT
     crate::display::wake();
+    // No epicenter to map yet: show the 強震モニタ instead — only for the first
+    // report of the event, so a follow-up does not pull the user back.
+    if prev.is_none() {
+        auto_kmoni();
+    }
     if speak { crate::voice::speak_prompt(&prompt); }
 }
 
@@ -881,6 +941,16 @@ pub fn start() {
                 // Expire a 震度速報 banner no epicenter report followed.
                 if PROMPT.lock().unwrap().as_ref().map(|p| now >= p.expires).unwrap_or(false) {
                     clear_prompt("expired");
+                }
+                // A deferred epicenter report is due: KMONI → MAP.
+                let due = PENDING_MAP.lock().unwrap().as_ref()
+                    .filter(|(_, d)| now >= *d).map(|(q, _)| q.clone());
+                if let Some(q) = due {
+                    *PENDING_MAP.lock().unwrap() = None;
+                    if AUTO_KMONI.load(Ordering::Relaxed)
+                        && crate::display::current_page() == crate::display::PAGE_KMONI {
+                        show_on_map(&q);
+                    }
                 }
                 // Expire the "new earthquake" map view and give the map back.
                 if NEWQ.lock().unwrap().as_ref().map(|n| now >= n.expires).unwrap_or(false) {

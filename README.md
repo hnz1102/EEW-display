@@ -19,9 +19,10 @@ Written in Rust (esp-idf-hal / esp-idf-svc).  The KiCad design of the board is i
 | Feature | Description |
 |---------|-------------|
 | Earthquake list | The 20 most recent events (8 rows visible, the list scrolls with the highlight): time (JST), magnitude, maximum intensity, depth, epicenter coordinates and tsunami flag |
+| 強震モニタ | The NIED Kyoshin Monitor realtime image (seismic intensity, PGA, PGV or PGD at ~1,000 stations), refreshed every second on its own page, with the highest value among the stations and the P/S wave circles during an EEW (see [Kyoshin Monitor page](#kyoshin-monitor-page)) |
 | Map | Google Maps Static API tile (satellite or roadmap) filling the screen, with the recent epicenters drawn on it, sized by magnitude and coloured by intensity; Japan overview by default, or centred on the quake picked in the list.  The nearest well-known place, with distance and direction, is shown for the selected / new / EEW epicenter |
-| EEW alert | On a warning the TFT switches to the map by itself, marks the forecast epicenter with a red `X` and shows magnitude, maximum forecast intensity and depth; the Web UI shows a red banner |
-| 震度速報 | The JMA seismic-intensity flash (issued about 1.5 minutes after a quake of intensity 3 or more, before the epicenter is known) is announced and shown at once — maximum intensity and the areas that observed it — and replaced by the full report when that arrives |
+| EEW alert | On a warning the TFT switches to the 強震モニタ page by itself (P/S wave fronts, live shaking); the MAP page marks the forecast epicenter with a red `X` and shows magnitude, maximum forecast intensity and depth; the Web UI shows a red banner |
+| 震度速報 | The JMA seismic-intensity flash (issued about 1.5 minutes after a quake of intensity 3 or more, before the epicenter is known) is announced, switches the TFT to the 強震モニタ page, and is shown at once — maximum intensity and the areas that observed it — and replaced by the full report when that arrives |
 | Voice | Chime + Japanese spoken announcement of every EEW, 震度速報 and newly received earthquake through the on-board MAX98357A amplifier and speaker; each can be switched off, and the volume set, in the Web UI (see [Spoken announcements](#spoken-announcements-japanese)) |
 | Screen saver / idle clock | After a configurable idle time the backlight goes off, or a full-screen analog clock (JST) is shown; a button press or an EEW / new earthquake returns to the pages (see [Screen saver and idle clock](#screen-saver-and-idle-clock)) |
 | Time sync | NTP (up to 4 servers) |
@@ -105,22 +106,63 @@ The unit starts on the MAP page; a short press of BOOT cycles the pages.
 |---|------|---------|
 | 1 | EARTHQUAKE | Recent earthquakes (list + details of the highlighted one) |
 | 2 | MAP | Full-screen Google map (480×266) between a one-line top bar (title, button legend, status icons, battery) and a two-column text band: the Japan overview, the quake picked in the list, or the EEW epicenter, with epicenters, scale bar and — for a selected / new / EEW quake — magnitude, intensity, depth, coordinates, nearest place and time |
-| 3 | SYSTEM INFO | Network, power, memory, earthquake feed state, display and firmware version |
+| 3 | KMONI | 強震モニタ realtime image (282×320) and a side panel: layer, image time, highest value, status, colour scale (see [Kyoshin Monitor page](#kyoshin-monitor-page)) |
+| 4 | SYSTEM INFO | Network, power, memory, earthquake feed state, display and firmware version |
 
 ### Buttons
 
-| Button | EARTHQUAKE page | MAP page | SYSTEM INFO |
-|--------|-----------------|----------|-------------|
-| PAGE/BOOT (GPIO0), short | next page | next page (returns the map to the Japan overview) | next page |
-| PAGE/BOOT (GPIO0), ≥ 10 s | factory reset (NVS erased, `cfg.toml` defaults restored) | same | same |
-| ZOOM-IN + (GPIO38) | highlight up | zoom in | zoom in |
-| ZOOM-OUT − (GPIO39) | highlight down | zoom out | zoom out |
-| MODE (GPIO40) | show the highlighted epicenter on the MAP | toggle satellite / roadmap | toggle satellite / roadmap |
+| Button | EARTHQUAKE page | MAP page | KMONI page | SYSTEM INFO |
+|--------|-----------------|----------|------------|-------------|
+| PAGE/BOOT (GPIO0), short | next page | next page (returns the map to the Japan overview) | next page | next page |
+| PAGE/BOOT (GPIO0), ≥ 10 s | factory reset (NVS erased, `cfg.toml` defaults restored) | same | same | same |
+| ZOOM-IN + (GPIO38) | highlight up | zoom in | replay 1 min forward (to live) | zoom in |
+| ZOOM-OUT − (GPIO39) | highlight down | zoom out | replay 1 min back | zoom out |
+| MODE (GPIO40) | show the highlighted epicenter on the MAP | toggle satellite / roadmap | next layer (Shindo → PGA → PGV → PGD) | toggle satellite / roadmap |
 
 While an EEW or a newly received earthquake is shown, BOOT (EXIT) returns to
 the normal view.  Buttons auto-repeat after 400 ms.  While the display is idle
 (backlight off or clock; see below) the first press only wakes it — its action
 is not performed.
+
+### Kyoshin Monitor page
+
+The KMONI page shows the realtime image of NIED's
+[強震モニタ](http://www.kmoni.bosai.go.jp/) (Kyoshin Monitor): the shaking
+measured at about 1,000 K-NET / KiK-net stations, drawn over the monitor's own
+base map and refreshed every second.  It is fetched over plain HTTP (no TLS, no
+API key) **only while the page is on screen** and the display is not idle;
+leaving the page closes the connection and frees the image.
+
+<p align="center"><img src="docs/images/tft/10-kmoni-overview.png" width="598" alt="KMONI page overview"></p>
+
+The diagram shows the page layout during an EEW.  The right-hand panel is the
+firmware's own drawing with sample values.  The map area is a stand-in drawn by
+the screenshot tool: the outline of Japan from [Natural Earth](https://www.naturalearthdata.com/)
+(public domain), made-up station values and P/S wave circles.  On the device it
+holds the NIED image, which is not reproduced here.
+
+| Item | Detail |
+|------|--------|
+| Image | The 352×400 GIF scaled to 282×320.  A screen pixel takes any opaque station pixel under it, so the small station dots survive the downscale |
+| Layers | MODE cycles **Shindo** (real-time JMA intensity), **PGA** (gal), **PGV** (cm/s) and **PGD** (cm), all at the surface |
+| Max | The highest value among the stations, read back from the colour scale (for Shindo with the JMA class, e.g. `2.3 (2)`) — an estimate from the image, not an official intensity |
+| Replay | **−DOWN** steps 1 minute back, **+UP** 1 minute forward, from the position shown (repeat presses, or hold to auto-repeat, to go further).  2 s after the last press it plays back from there at real speed (panel: `SEEK -12 min (2s)`, then `REPLAY -12 min`); stepping forward to the present, or playback catching up, returns to live.  The server keeps about 3 hours of images, so it goes back at most 180 minutes.  Leaving the page, or an EEW / 震度速報 switching to it from another page, starts live again |
+| P/S waves | While an EEW is in progress the monitor's P (blue) and S (red) wave fronts are drawn over the image and the panel shows `P/S WAVE (EEW)` (checked every 3 s, every second while present) |
+| Timing | The server's newest image time (`latest.json`) is read when the page opens and every minute; the offset to the NTP clock picks each second's image.  The panel shows `Delayed Ns` when no new frame has arrived for 5 s |
+| Cost | About two small HTTP requests (≈ 8 KB) per second on one keep-alive connection; the composited frame and the base map use ≈ 360 KB of PSRAM |
+
+An **EEW** or a **震度速報** (intensity known, epicenter not yet) switches the
+TFT to this page by itself, from any page, and the title shows the alert
+(`EEW M6.1 I6-` in red, `SHINDO 3 RPT` in orange).  For an EEW the MAP page is
+still framed on the forecast epicenter, so it is there one PAGE press away; a
+follow-up 震度速報 for the same event does not switch the page again.  When the
+epicenter report then arrives, the TFT moves on to the MAP page to show it — at
+once if 3 minutes have passed since the origin time, else at the 3-minute mark,
+so the shaking stays in view at least that long.  Any button pressed on the
+page (PAGE, replay) cancels that automatic step.  The
+images belong to NIED (防災科学技術研究所); their URLs are not a documented API
+and may change without notice.  Keep the use personal and the request rate as
+it is.
 
 ### Status icons
 
@@ -197,7 +239,7 @@ stand-in.
 | ![Earthquake list](docs/images/tft/01-quake.png)<br>**EARTHQUAKE** | ![Map overview](docs/images/tft/02-map-overview.png)<br>**MAP** (overview) | ![Map quake focus](docs/images/tft/03-map-quake-focus.png)<br>**MAP** (quake picked from the list) |
 | ![New quake](docs/images/tft/04-map-new-quake.png)<br>**MAP** (new earthquake) | ![EEW](docs/images/tft/05-map-eew.png)<br>**MAP** (EEW) | ![System info](docs/images/tft/06-info.png)<br>**SYSTEM INFO** |
 | ![Waiting](docs/images/tft/01b-quake-waiting.png)<br>**EARTHQUAKE** (waiting for data) | ![System message](docs/images/tft/07-system-message.png)<br>System message overlay | ![Satellite](docs/images/tft/02b-map-overview-satellite.png)<br>**MAP** (satellite) |
-| ![Idle clock](docs/images/tft/08-idle-clock.png)<br>Idle clock (`idle_mode = "clock"`) | | |
+| ![Idle clock](docs/images/tft/08-idle-clock.png)<br>Idle clock (`idle_mode = "clock"`) | ![KMONI overview](docs/images/tft/10-kmoni-overview.png)<br>**KMONI** (overview diagram; the map area is a stand-in, see [Kyoshin Monitor page](#kyoshin-monitor-page)) | |
 
 ---
 
@@ -215,7 +257,7 @@ and a synced clock (NTP), because the connection is TLS.
 | **MAP** page | Epicenters of recent earthquakes inside the visible map are drawn as circles — sized by magnitude, coloured by maximum intensity — with a label such as `M5.2 I5-` |
 | **Web UI** (configuration page) | A *Recent Earthquakes* card with the epicenter name (Japanese), magnitude, intensity, depth and tsunami status.  The epicenter name opens the Web UI map (`/map?lat=…&lon=…&zoom=…`) centred on it |
 | **震度速報** | An orange band on the MAP page (`SHINDO REPORT Imax 3`, `Epicenter: pending`, number of areas at the maximum intensity, quake time), the title `SHINDO 3 (no epicenter yet)`, a status line on the EARTHQUAKE page, and an orange banner in the Web UI with the area names in Japanese.  It disappears when the epicenter report for the same quake arrives, or after 15 minutes |
-| **EEW alert** | On a warning the TFT switches to the MAP page by itself and centres the forecast epicenter: a large red `X`, the header turns red (`!! EEW M6.3 I5- !!`) and a box at the bottom right of the map shows magnitude, maximum forecast intensity, depth, coordinates and issue time.  The Web UI shows a red banner with the forecast areas |
+| **EEW alert** | On a warning the TFT switches to the KMONI page (強震モニタ, with the P/S wave fronts) by itself and frames the forecast epicenter on the MAP page.  There: a large red `X`, the header turns red (`!! EEW M6.3 I5- !!`) and a box at the bottom right of the map shows magnitude, maximum forecast intensity, depth, coordinates and issue time.  The Web UI shows a red banner with the forecast areas |
 
 The TFT font is ASCII only, so Japanese epicenter and area names appear in the
 Web UI only; the TFT shows the coordinates and, on the MAP page, the nearest
@@ -409,9 +451,11 @@ turned on or off (both on by default; stored in NVS and overriding
 p2pquake.net ◄── quake.rs (WebSocket: EEW + events, REST fallback)
                     │
                     ├── display.rs ── ILI9488 driver + RGB565 framebuffer, screen saver / idle clock
-                    │      └── display_pages.rs (EARTHQUAKE / MAP / SYSTEM INFO / clock drawing)
+                    │      └── display_pages.rs (EARTHQUAKE / MAP / KMONI / SYSTEM INFO / clock drawing)
                     │             └── place.rs (epicenter → nearest place text)
                     ├── map_display.rs ── persistent fetch worker ──► Google Static Maps (HTTPS)
+                    ├── kmoni.rs ── fetch worker (KMONI page only) ──► NIED 強震モニタ (HTTP, GIF)
+                    │      └── kmoni_img.rs (GIF decode, scaling, colour scale)
                     ├── voice.rs ── sentences from the `voice` flash partition
                     │      └── audio.rs ── I2S → MAX98357A (chimes, ADPCM speech, test tone)
                     └── httpserver.rs ── Web UI: config, quake list, map, audio
@@ -430,6 +474,8 @@ eew-display/
 │   ├── display_pages.rs  # Page drawing (earthquake, map, info, idle clock); no ESP-IDF dependency
 │   ├── clock_font_data.rs # Generated anti-aliased glyphs for the idle clock's date
 │   ├── map_display.rs    # Map tile fetch, JPEG decode, zoom
+│   ├── kmoni.rs          # 強震モニタ fetch worker (KMONI page)
+│   ├── kmoni_img.rs      # 強震モニタ GIF decode, scaling, colour scale; no ESP-IDF dependency
 │   ├── audio.rs          # MAX98357A I2S output: voice playback (ADPCM) + test tone
 │   ├── voice.rs          # Spoken-announcement sentences from the `voice` partition
 │   ├── place.rs          # Epicenter → nearest place text (offline table)
@@ -812,6 +858,18 @@ The key is taken from the `GOOGLE_MAPS_API_KEY` environment variable, else
 (gitignored).  Without a key — or with `SCREENSHOTS_OFFLINE=1` — a schematic map
 is drawn instead.  The firmware version on the SYSTEM INFO sample is read from
 `Cargo.toml`.
+
+The KMONI samples (`09*-kmoni*.png`, for checking the layout; gitignored and
+not shown here, the images belong to NIED) are real 強震モニタ images at the
+server's newest time (or at `KMONI_STAMP=YYYYMMDDHHMMSS`, JST), fetched with
+`curl` and cached in `tools/screenshots/.kmoni-cache/` (gitignored), and run
+through the firmware's own `src/kmoni_img.rs`.  With `SCREENSHOTS_OFFLINE=1`
+only cached images are used; without them those samples are skipped.
+`10-kmoni-overview.png`, the diagram in [Kyoshin Monitor page](#kyoshin-monitor-page),
+uses no NIED image: the panel is drawn from sample values and the map area is a
+stand-in drawn by the tool itself from the Natural Earth outline of Japan
+(`tools/screenshots/src/japan_outline.rs`, public domain), so it is rendered
+offline and committed.
 
 ---
 

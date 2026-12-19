@@ -6,11 +6,13 @@
 //
 // GPIO38/GPIO39 (active-low, internal pull-up) are context-sensitive:
 //   On the quake page : move the list highlight (GPIO38 = up, GPIO39 = down)
+//   On the KMONI page : replay forward / back by 1 min (GPIO38 = forward, GPIO39 = back)
 //   Otherwise         : MAP zoom in / out
 //   Buttons debounced at 50 ms, with 400 ms initial delay then 300 ms repeat.
 //
 // GPIO40 (active-low, internal pull-up) is also context-sensitive:
 //   On the quake page : show the highlighted epicenter on the MAP page
+//   On the KMONI page : next 強震モニタ layer (Shindo / PGA / PGV / PGD)
 //   Otherwise         : MAP type toggle (satellite ↔ roadmap)
 
 use std::thread;
@@ -25,8 +27,12 @@ const ZOOM_REPEAT_MS: u64 = 300;
 /// GPIO38 (UP, +) action: move the list highlight up, or zoom in —
 /// whichever applies to the currently displayed page.
 fn step_plus() {
-    if crate::display::current_page() == crate::display::PAGE_QUAKE {
+    let page = crate::display::current_page();
+    if page == crate::display::PAGE_QUAKE {
         crate::quake::move_sel(-1);
+    } else if page == crate::display::PAGE_KMONI {
+        crate::quake::clear_auto_kmoni();
+        crate::kmoni::seek(1);
     } else {
         crate::map_display::zoom_in();
     }
@@ -34,8 +40,12 @@ fn step_plus() {
 
 /// GPIO39 action: mirror of [`step_plus`] in the opposite direction.
 fn step_minus() {
-    if crate::display::current_page() == crate::display::PAGE_QUAKE {
+    let page = crate::display::current_page();
+    if page == crate::display::PAGE_QUAKE {
         crate::quake::move_sel(1);
+    } else if page == crate::display::PAGE_KMONI {
+        crate::quake::clear_auto_kmoni();
+        crate::kmoni::seek(-1);
     } else {
         crate::map_display::zoom_out();
     }
@@ -105,6 +115,7 @@ fn button_task(btn_pin: Gpio0, zoom_in_pin: Gpio38, zoom_out_pin: Gpio39, map_ty
                     let elapsed = start.elapsed().as_millis() as u64;
                     info!("GPIO0 short press ({}ms) -- next display page", elapsed);
                     crate::quake::clear_focus();
+                    crate::quake::clear_auto_kmoni();
                     crate::display::next_page();
                 }
             }
@@ -162,6 +173,8 @@ fn button_task(btn_pin: Gpio0, zoom_in_pin: Gpio38, zoom_out_pin: Gpio39, map_ty
                     info!("GPIO40 press -- showing selected epicenter on MAP");
                     crate::display::set_page(crate::display::PAGE_MAP);
                 }
+            } else if crate::display::current_page() == crate::display::PAGE_KMONI {
+                crate::kmoni::cycle_layer();
             } else {
                 let is_sat = crate::map_display::toggle_map_type();
                 info!("GPIO40 press -- map type toggled to {}",

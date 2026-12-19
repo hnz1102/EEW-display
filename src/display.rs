@@ -250,6 +250,9 @@ pub fn set_idle_clock(on: bool) { IDLE_CLOCK.store(on, Ordering::Relaxed); }
 /// Restart the idle timer, turning the screen back on if it is off.
 pub fn wake() { WAKE.store(true, Ordering::Relaxed); }
 
+/// true while the display is idle (backlight off or the clock showing).
+pub fn screen_off() -> bool { SCREEN_OFF.load(Ordering::Relaxed) }
+
 /// Like [`wake`], but tells whether the screen was off. The buttons use this to
 /// swallow the press that only wakes the screen.
 pub fn wake_if_off() -> bool {
@@ -327,6 +330,7 @@ fn display_task(
     let mut last_page = current_page();
     let mut prev_info_lines: Vec<String> = Vec::new();
     let mut prev_quake_slots: Vec<String> = Vec::new();
+    let mut prev_kmoni_slots: Vec<String> = Vec::new();
     let mut prev_map_sig: u32 = 0xFFFF_FFFF;
     // Track previous system message to detect changes
     let mut prev_system_message: Option<(String, String)> = None;
@@ -444,16 +448,18 @@ fn display_task(
 
             if force_full_redraw {
                 display.clear(Rgb565::BLACK).unwrap();
-                // The map page draws its own one-line top bar.
-                if page != PAGE_MAP { draw_header(&mut display, page, &header_style); }
+                // The map and KMONI pages draw their own title.
+                if page != PAGE_MAP && page != PAGE_KMONI { draw_header(&mut display, page, &header_style); }
                 prev_info_lines.clear();
                 prev_quake_slots.clear();
+                prev_kmoni_slots.clear();
                 prev_map_sig = 0xFFFF_FFFF;
             }
 
             match page {
                 PAGE_QUAKE => draw_quake_page(&mut display, force_full_redraw, &mut prev_quake_slots),
                 PAGE_MAP   => map_redrawn = draw_map_page(&mut display, force_full_redraw, &mut prev_map_sig),
+                PAGE_KMONI => draw_kmoni_page(&mut display, force_full_redraw, &mut prev_kmoni_slots),
                 PAGE_INFO  => draw_info_page(&mut display, force_full_redraw, &mut prev_info_lines),
                 _ => {}
             }

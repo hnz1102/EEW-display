@@ -12,6 +12,10 @@
 mod display_pages;
 #[path = "../../../src/place.rs"]
 mod place;
+#[path = "../../../src/kmoni_img.rs"]
+mod kmoni_img;
+mod kmoni;
+mod japan_outline;
 mod httpserver;
 mod map_display;
 mod quake;
@@ -69,12 +73,15 @@ impl Fb {
     fn new() -> Self { Fb(vec![Rgb565::BLACK; (W * (H + CAP_H)) as usize], false) }
 
     /// Mark the picture as showing sample data: adds a caption band below it.
-    fn with_sample_note(mut self) -> Self {
+    fn with_sample_note(self) -> Self { self.with_note(SAMPLE_NOTE) }
+
+    /// Add a caption band below the picture with `note`.
+    fn with_note(mut self, note: &str) -> Self {
         let mut band = Band(&mut self);
         let _ = band.clear(Rgb565::new(2, 4, 2));
         let style = MonoTextStyle::new(&FONT_6X12, Rgb565::CSS_ORANGE);
-        let x = ((W as i32) - SAMPLE_NOTE.len() as i32 * 6) / 2;
-        let _ = Text::new(SAMPLE_NOTE, Point::new(x.max(2), 13), style).draw(&mut band);
+        let x = ((W as i32) - note.len() as i32 * 6) / 2;
+        let _ = Text::new(note, Point::new(x.max(2), 13), style).draw(&mut band);
         self.1 = true;
         self
     }
@@ -127,7 +134,7 @@ fn header_style() -> MonoTextStyle<'static, Rgb565> {
 /// What `display_task` does on a full redraw: clear, header, page, battery icon.
 fn render(page: u8, batt: u8, body: impl FnOnce(&mut Fb)) -> Fb {
     let mut fb = Fb::new();
-    if page != PAGE_MAP { draw_header(&mut fb, page, &header_style()); }
+    if page != PAGE_MAP && page != PAGE_KMONI { draw_header(&mut fb, page, &header_style()); }
     body(&mut fb);
     draw_battery_icon(&mut fb, batt, page == PAGE_MAP);
     let (w, s) = net_status();
@@ -255,6 +262,67 @@ fn main() {
     }));
     quake::set_eew(None);
 
+    // 5b. 強震モニタ: real images (newest), Shindo and PGA layers, plus the
+    // page before the first frame arrives
+    kmoni::clear("Connecting...");
+    save("09b-kmoni-connecting.png", render(PAGE_KMONI, batt, |fb| {
+        draw_kmoni_page(fb, true, &mut Vec::new());
+    }));
+    let stamp = std::env::var("KMONI_STAMP").ok();
+    for (layer, name) in [(0u8, "09-kmoni.png"), (1, "09c-kmoni-pga.png")] {
+        if kmoni::load(layer, stamp.as_deref()) {
+            save(name, render(PAGE_KMONI, batt, |fb| {
+                draw_kmoni_page(fb, true, &mut Vec::new());
+            }));
+        } else {
+            eprintln!("kmoni fetch failed; skipping {name}");
+        }
+    }
+    // An EEW switches the TFT to the KMONI page; its title shows the alert.
+    if kmoni::load(0, stamp.as_deref()) {
+        quake::set_eew(Some(quake::Eew {
+            time: "2026/10/12 03:22:10".into(), name: String::new(),
+            lat: 35.30, lon: 139.95, depth: 30, mag: 6.1, max_scale: 55,
+            areas: String::new(),
+        }));
+        save("09d-kmoni-eew.png", render(PAGE_KMONI, batt, |fb| {
+            draw_kmoni_page(fb, true, &mut Vec::new());
+        }));
+        quake::set_eew(None);
+    }
+    // Replay: choosing the position, then playing back
+    if kmoni::load(0, stamp.as_deref()) {
+        for (r, name) in [(kmoni::Replay::Seek { behind: 12 * 60, starts_in: 2 }, "09e-kmoni-seek.png"),
+                          (kmoni::Replay::Play { behind: 72 * 60 }, "09f-kmoni-replay.png")] {
+            kmoni::set_replay(r);
+            save(name, render(PAGE_KMONI, batt, |fb| {
+                draw_kmoni_page(fb, true, &mut Vec::new());
+            }));
+        }
+        kmoni::set_replay(kmoni::Replay::Live);
+    }
+
+    // 5c. KMONI overview diagram for the README: the panel is the firmware's
+    // own drawing with sample values; the map area is a stand-in drawn here
+    // (no NIED image), with labels in a margin pointing at the panel items.
+    {
+        kmoni::set_sample(kmoni::Status {
+            time: "2026/10/12 03:22:31".into(), layer: 0,
+            max_p: Some((4.6 + 3.0) / 10.0), wave: true, ..Default::default()
+        });
+        quake::set_eew(Some(quake::Eew {
+            time: "2026/10/12 03:22:10".into(), name: String::new(),
+            lat: 35.30, lon: 139.95, depth: 30, mag: 6.1, max_scale: 55,
+            areas: String::new(),
+        }));
+        let mut fb = render(PAGE_KMONI, batt, |fb| {
+            draw_kmoni_page(fb, true, &mut Vec::new());
+        });
+        quake::set_eew(None);
+        draw_kmoni_standin(&mut fb);
+        save_kmoni_overview(&fb, &out.join("10-kmoni-overview.png"), scale);
+    }
+
     // 6. System info
     save("06-info.png", render(PAGE_INFO, batt, |fb| {
         draw_info_page(fb, true, &mut Vec::new());
@@ -264,4 +332,150 @@ fn main() {
     let mut fb = Fb::new();
     draw_system_message(&mut fb, "FACTORY RESET", "Erasing NVS...\nPlease wait...", &header_style(), true);
     save("07-system-message.png", fb);
+}
+
+/// Left 282x320 of the KMONI overview: a stand-in for the NIED image drawn
+/// from the Natural Earth outline of Japan (public domain), with made-up
+/// station values for the sample EEW and its P/S wave fronts.
+fn draw_kmoni_standin(fb: &mut Fb) {
+    use embedded_graphics::primitives::{Circle, Line, PrimitiveStyle};
+    let (iw, ih) = (kmoni::IMG_W as i32, kmoni::IMG_H as i32);
+    // Equirectangular, y stretched by 1/cos(36°) so the shape looks right.
+    const LON0: f32 = 128.4;
+    const LAT1: f32 = 45.75;
+    const SX: f32 = 15.9;
+    const SY: f32 = SX * 1.236;
+    let to_px = |lon: f32, lat: f32| ((lon - LON0) * SX, (LAT1 - lat) * SY + 8.0);
+    let polys: Vec<Vec<(f32, f32)>> = japan_outline::JAPAN.iter().map(|r| r.iter()
+        .map(|&(a, b)| to_px(120.0 + a as f32 / 100.0, b as f32 / 100.0)).collect()).collect();
+    let on_land = |x: f32, y: f32| {
+        let mut inside = false;
+        for r in &polys {
+            let mut j = r.len() - 1;
+            for i in 0..r.len() {
+                let ((xi, yi), (xj, yj)) = (r[i], r[j]);
+                if (yi > y) != (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi { inside = !inside; }
+                j = i;
+            }
+        }
+        inside
+    };
+    let sea = Rgb565::new(3, 7, 9);
+    let land = Rgb565::new(7, 15, 8);
+    let coast = Rgb565::new(13, 27, 14);
+    for y in 0..ih {
+        for x in 0..iw {
+            let c = if on_land(x as f32 + 0.5, y as f32 + 0.5) { land } else { sea };
+            let _ = Pixel(Point::new(x, y), c).draw(fb);
+        }
+    }
+    for r in &polys {
+        for w in r.windows(2) {
+            let _ = Line::new(Point::new(w[0].0 as i32, w[0].1 as i32), Point::new(w[1].0 as i32, w[1].1 as i32))
+                .into_styled(PrimitiveStyle::with_stroke(coast, 1)).draw(fb);
+        }
+    }
+
+    // Made-up stations on land: intensity falls off with distance from the
+    // sample EEW's epicentre (35.30N 139.95E), with a little scatter.
+    let (ex, ey) = to_px(139.95, 35.30);
+    let km_per_px = 111.0 / SY;
+    let mut seed: u32 = 12345;
+    let mut rnd = || { seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345); (seed >> 16) as f32 / 65536.0 };
+    for gy in (2..ih).step_by(6) {
+        for gx in (2..iw).step_by(6) {
+            let (x, y) = (gx as f32 + rnd() * 5.0, gy as f32 + rnd() * 5.0);
+            if !on_land(x + 1.0, y + 1.0) || rnd() < 0.25 { continue; }
+            let d = ((x - ex).powi(2) + (y - ey).powi(2)).sqrt() * km_per_px;
+            let i = 5.0 - 3.4 * (1.0 + d / 25.0).log10() + (rnd() - 0.5) * 0.8;
+            let (r, g, b) = kmoni_img::p_to_rgb(((i + 3.0) / 10.0).clamp(0.0, 1.0));
+            let _ = fb.fill_solid(&Rectangle::new(Point::new(x as i32, y as i32), Size::new(3, 3)),
+                                  Rgb565::new(r >> 3, g >> 2, b >> 3));
+        }
+    }
+    // P (blue) and S (red) wave fronts 21 s after the origin time.
+    let epi = Point::new(ex as i32, ey as i32);
+    let pcol = Rgb565::new(6, 22, 31);
+    let scol = Rgb565::new(31, 8, 6);
+    for (km, c) in [(21.0 * 6.5, pcol), (21.0 * 3.6, scol)] {
+        let d = (2.0 * km / km_per_px) as u32;
+        let _ = Circle::with_center(epi, d).into_styled(PrimitiveStyle::with_stroke(c, 2)).draw(fb);
+    }
+    let xs = PrimitiveStyle::with_stroke(scol, 2);
+    let _ = Line::new(epi - Point::new(4, 4), epi + Point::new(4, 4)).into_styled(xs).draw(fb);
+    let _ = Line::new(epi - Point::new(4, -4), epi + Point::new(4, -4)).into_styled(xs).draw(fb);
+
+    let dim = MonoTextStyle::new(&FONT_6X12, Rgb565::new(20, 40, 20));
+    for (i, l) in ["Map area 282x320", "(stand-in drawing)"].iter().enumerate() {
+        let _ = Text::new(l, Point::new(6, 14 + i as i32 * 12), dim).draw(fb);
+    }
+    let (lx, ly) = (176, 262);
+    for (k, (l, c)) in [("P wave", pcol), ("S wave", scol)].into_iter().enumerate() {
+        let y = ly + k as i32 * 13;
+        let _ = Line::new(Point::new(lx, y - 4), Point::new(lx + 14, y - 4))
+            .into_styled(PrimitiveStyle::with_stroke(c, 2)).draw(fb);
+        let _ = Text::new(l, Point::new(lx + 20, y), dim).draw(fb);
+    }
+    let _ = Text::new("Stations", Point::new(lx, ly + 26), dim).draw(fb);
+    let _ = Text::new("(sample)", Point::new(lx, ly + 38), dim).draw(fb);
+}
+
+/// Save the KMONI overview: the screen, a margin on the right with labels and
+/// arrows pointing at the panel items, and a caption band below.
+fn save_kmoni_overview(fb: &Fb, path: &PathBuf, scale: u32) {
+    use embedded_graphics::primitives::{Line, PrimitiveStyle, Triangle};
+    const MARGIN: u32 = 118;
+    struct Canvas(Vec<Rgb565>);
+    const CW: u32 = W + MARGIN;
+    const CH: u32 = H + CAP_H;
+    impl OriginDimensions for Canvas { fn size(&self) -> Size { Size::new(CW, CH) } }
+    impl DrawTarget for Canvas {
+        type Color = Rgb565;
+        type Error = Infallible;
+        fn draw_iter<I: IntoIterator<Item = Pixel<Rgb565>>>(&mut self, pixels: I) -> Result<(), Infallible> {
+            for Pixel(p, c) in pixels {
+                if p.x >= 0 && p.y >= 0 && (p.x as u32) < CW && (p.y as u32) < CH {
+                    self.0[(p.y as u32 * CW + p.x as u32) as usize] = c;
+                }
+            }
+            Ok(())
+        }
+    }
+    let bg = Rgb565::new(4, 8, 5);
+    let mut cv = Canvas(vec![bg; (CW * CH) as usize]);
+    for y in 0..H {
+        for x in 0..W { cv.0[(y * CW + x) as usize] = fb.0[(y * W + x) as usize]; }
+    }
+    let lab = MonoTextStyle::new(&FONT_6X12, Rgb565::WHITE);
+    let arrow = Rgb565::new(31, 46, 0);
+    let x0 = W as i32;
+    for (y, l) in [(18, "Title / alert"), (47, "Layer"), (86, "Image time"), (134, "Max value"),
+                   (162, "Status / replay"), (183, "EEW wave mark"), (206, "Colour scale"),
+                   (258, "Credit"), (284, "Buttons")] {
+        let _ = Triangle::new(Point::new(x0 + 1, y - 4), Point::new(x0 + 6, y - 7), Point::new(x0 + 6, y - 1))
+            .into_styled(PrimitiveStyle::with_fill(arrow)).draw(&mut cv);
+        let _ = Line::new(Point::new(x0 + 6, y - 4), Point::new(x0 + 14, y - 4))
+            .into_styled(PrimitiveStyle::with_stroke(arrow, 1)).draw(&mut cv);
+        let _ = Text::new(l, Point::new(x0 + 18, y), lab).draw(&mut cv);
+    }
+    let note = "Overview diagram - the map area is a stand-in (Natural Earth outline), not the NIED image";
+    let style = MonoTextStyle::new(&FONT_6X12, Rgb565::CSS_ORANGE);
+    let _ = Text::new(note, Point::new(((CW as i32) - note.len() as i32 * 6) / 2, H as i32 + 13), style).draw(&mut cv);
+
+    let (w, h) = (CW * scale, CH * scale);
+    let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let p = cv.0[((y / scale) * CW + x / scale) as usize];
+            let (r, g, b) = (p.r(), p.g(), p.b());
+            rgb.push((r << 3) | (r >> 2));
+            rgb.push((g << 2) | (g >> 4));
+            rgb.push((b << 3) | (b >> 2));
+        }
+    }
+    let mut enc = png::Encoder::new(BufWriter::new(File::create(path).unwrap()), w, h);
+    enc.set_color(png::ColorType::Rgb);
+    enc.set_depth(png::BitDepth::Eight);
+    enc.write_header().unwrap().write_image_data(&rgb).unwrap();
+    println!("wrote {} ({}x{})", path.display(), w, h);
 }

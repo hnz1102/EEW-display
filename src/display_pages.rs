@@ -3,7 +3,8 @@
 //! `tools/screenshots` can compile this file on the host and render each page
 //! to a PNG.
 //!
-//! Pages: EARTHQUAKE (recent list) → MAP (epicenters / EEW) → INFO → ...
+//! Pages: EARTHQUAKE (recent list) → MAP (epicenters / EEW) → KMONI (強震モニタ)
+//! → INFO → ...
 use std::sync::Mutex;
 use core::sync::atomic::{AtomicU8, Ordering};
 use embedded_graphics::{
@@ -27,11 +28,12 @@ const INFO_ROW_H: i32 = 18;
 const INFO_CHAR_W: i32 = 8;
 
 // ─── Display page management ─────────────────────────────────────────────
-// Page order: QUAKE(0) → MAP(1) → INFO(2) → QUAKE ...
+// Page order: QUAKE(0) → MAP(1) → KMONI(2) → INFO(3) → QUAKE ...
 pub const PAGE_QUAKE: u8 = 0;
 pub const PAGE_MAP:   u8 = 1;
-pub const PAGE_INFO:  u8 = 2;
-pub(crate) const PAGE_COUNT: u8 = 3;
+pub const PAGE_KMONI: u8 = 2;
+pub const PAGE_INFO:  u8 = 3;
+pub(crate) const PAGE_COUNT: u8 = 4;
 
 pub(crate) static CURRENT_PAGE: AtomicU8 = AtomicU8::new(PAGE_MAP);
 
@@ -318,6 +320,7 @@ pub(crate) fn draw_header<D: DrawTarget<Color = Rgb565>>(
     let title = match page {
         PAGE_QUAKE => format!("EARTHQUAKE    {}/{}", page_num, PAGE_COUNT),
         PAGE_MAP   => format!("MAP           {}/{}", page_num, PAGE_COUNT),
+        PAGE_KMONI => format!("KMONI         {}/{}", page_num, PAGE_COUNT),
         PAGE_INFO  => format!("SYSTEM INFO   {}/{}", page_num, PAGE_COUNT),
         _          => format!("PAGE {}        {}/{}", page, page_num, PAGE_COUNT),
     };
@@ -799,6 +802,165 @@ pub(crate) fn draw_quake_page<D: DrawTarget<Color = Rgb565>>(
     if force {
         draw_legend_row(display, &[Legend::Page("PAGE"), Legend::Up, Legend::Down, Legend::Action("MAP")], SCREEN_W);
     }
+}
+
+// ─── 強震モニタ (KMONI) page ──────────────────────────────────────────────
+//
+// The NIED Kyoshin Monitor realtime image (352×400 GIF, scaled to 282×320)
+// on the left, refreshed every second by the worker in kmoni.rs while this
+// page is shown; a side panel on the right with the image time, the highest
+// value among the stations, the colour scale and the status. The red button
+// cycles the layer (Shindo / PGA / PGV / PGD); -DOWN / +UP step a replay back /
+// forward by a minute, playing from there 2 s after the last press.
+
+const KM_X: i32 = crate::kmoni::IMG_W as i32;
+/// Left edge of the panel text.
+const KM_TX: i32 = KM_X + 8;
+/// Colour bar in the panel.
+const KM_BAR_X: i32 = KM_TX;
+const KM_BAR_W: i32 = SCREEN_W - 10 - KM_BAR_X;
+const KM_BAR_Y: i32 = 200;
+const KM_BAR_H: i32 = 12;
+
+fn rgb(c: (u8, u8, u8)) -> Rgb565 {
+    Rgb565::new(c.0 >> 3, c.1 >> 2, c.2 >> 3)
+}
+
+pub(crate) fn draw_kmoni_page<D: DrawTarget<Color = Rgb565>>(
+    display: &mut D,
+    force: bool,
+    prev_slots: &mut Vec<String>,
+) {
+    let st = crate::kmoni::status();
+    let ver = crate::kmoni::version();
+    let layer = crate::kmoni::layer();
+    let age = crate::kmoni::age_secs();
+    let has_image = !st.time.is_empty();
+    // The layer the image on screen is of (the selection may be newer).
+    let shown = if has_image { crate::kmoni::layer_def(st.layer) } else { layer };
+
+    // An EEW or a 震度速報 (both switch the TFT here) replaces the title.
+    let (title, title_col, title_font) = if let Some(e) = crate::quake::eew() {
+        (format!("EEW M{:.1} I{}", e.mag.max(0.0), e.intensity()), Rgb565::RED, &FONT_8X13)
+    } else if let Some(p) = crate::quake::prompt() {
+        (format!("SHINDO {} RPT", p.intensity()), Rgb565::CSS_ORANGE, &FONT_8X13)
+    } else {
+        (format!("KMONI {}/{}", PAGE_KMONI + 1, PAGE_COUNT), Rgb565::CSS_LIGHT_GREEN, &FONT_10X20)
+    };
+
+    // Slots, each redrawn only when its signature changes:
+    // [0] image, [1] layer, [2] time, [3] max, [4] status, [5] colour bar, [6] title.
+    const REPLAY_COL: Rgb565 = Rgb565::new(31, 20, 31);
+    let replay = crate::kmoni::replay();
+    let status_line = if let crate::kmoni::Replay::Seek { behind, starts_in } = replay {
+        (format!("SEEK {}  ({}s)", crate::kmoni_img::fmt_behind(behind), starts_in), REPLAY_COL)
+    } else if !st.note.is_empty() {
+        (st.note.clone(), Rgb565::CSS_ORANGE)
+    } else if !has_image {
+        ("Connecting...".to_string(), Rgb565::CSS_ORANGE)
+    } else if let crate::kmoni::Replay::Play { behind } = replay {
+        (format!("REPLAY {}", crate::kmoni_img::fmt_behind(behind)), REPLAY_COL)
+    } else if age >= 5 {
+        (format!("Delayed {}s", age.min(999)), Rgb565::CSS_ORANGE)
+    } else {
+        ("LIVE".to_string(), Rgb565::CSS_LIGHT_GREEN)
+    };
+    let sigs = vec![
+        format!("{}", ver),
+        layer.name.to_string(),
+        st.time.clone(),
+        format!("{:?}|{}", st.max_p, shown.name),
+        format!("{}|{}", status_line.0, st.wave),
+        shown.name.to_string(),
+        title.clone(),
+    ];
+    let changed = |i: usize| force || prev_slots.len() != sigs.len() || prev_slots[i] != sigs[i];
+
+    // ── Image ────────────────────────────────────────────────────────────────
+    if changed(0) {
+        let rect = Rectangle::new(Point::zero(),
+            Size::new(crate::kmoni::IMG_W as u32, crate::kmoni::IMG_H as u32));
+        let mut drawn = false;
+        crate::kmoni::with_pixels(|px| {
+            let _ = display.fill_contiguous(&rect, px.iter().map(|&p| Rgb565::new(
+                ((p >> 11) & 0x1F) as u8, ((p >> 5) & 0x3F) as u8, (p & 0x1F) as u8)));
+            drawn = true;
+        });
+        if !drawn {
+            fill(display, 0, 0, KM_X, SCREEN_H, Rgb565::BLACK);
+            let _ = Rectangle::new(Point::new(0, 0), Size::new(KM_X as u32, SCREEN_H as u32))
+                .into_styled(PrimitiveStyle::with_stroke(Rgb565::new(4, 8, 4), 1)).draw(display);
+            text(display, "Kyoshin Monitor", 80, 150, &FONT_8X13, DIM);
+            text(display, &status_line.0, 80, 170, &FONT_8X13, status_line.1);
+        }
+    }
+
+    // ── Panel ────────────────────────────────────────────────────────────────
+    if force {
+        fill(display, KM_X, 0, SCREEN_W - KM_X, SCREEN_H, Rgb565::BLACK);
+        fill(display, KM_X, HEADER_H, SCREEN_W - KM_X, 1, Rgb565::CSS_DARK_GREEN);
+        text(display, "Source: NIED Kyoshin Monitor", KM_TX, 262, &FONT_6X12, DIM);
+        let x = draw_legend(display, KM_TX, 286, &[Legend::Up, Legend::Down]);
+        text(display, "replay", x - 4, 285, &FONT_6X12, DIM);
+        draw_legend(display, KM_TX, LEGEND_Y + 16, &[Legend::Page("PAGE"), Legend::Action("TYPE")]);
+    }
+    if changed(6) {
+        // Up to the status icons, which are drawn by the caller.
+        fill(display, KM_X, 0, STATUS_X - KM_X, HEADER_H, Rgb565::BLACK);
+        let baseline = if title_font.character_size.height > 13 { 21 } else { 18 };
+        text(display, &title, KM_TX, baseline, title_font, title_col);
+    }
+    if changed(1) {
+        fill(display, KM_X, 32, SCREEN_W - KM_X, 26, Rgb565::BLACK);
+        text(display, layer.name, KM_TX, 52, &FONT_10X20, Rgb565::CSS_CYAN);
+        text(display, "surface", KM_TX + layer.name.len() as i32 * 10 + 8, 51, &FONT_8X13, DIM);
+    }
+    if changed(2) {
+        fill(display, KM_X, 60, SCREEN_W - KM_X, 42, Rgb565::BLACK);
+        if has_image {
+            text(display, st.time.get(..10).unwrap_or(""), KM_TX, 74, &FONT_8X13, Rgb565::WHITE);
+            text(display, &format!("{} JST", st.time.get(11..).unwrap_or("")), KM_TX, 96, &FONT_10X20, Rgb565::YELLOW);
+        } else {
+            text(display, "--/--/--", KM_TX, 74, &FONT_8X13, DIM);
+            text(display, "--:--:--", KM_TX, 96, &FONT_10X20, DIM);
+        }
+    }
+    if changed(3) {
+        fill(display, KM_X, 104, SCREEN_W - KM_X, 42, Rgb565::BLACK);
+        text(display, "Max", KM_TX, 118, &FONT_8X13, CYAN);
+        match st.max_p {
+            Some(p) if has_image => {
+                let c = rgb(crate::kmoni_img::p_to_rgb(p));
+                fill(display, KM_TX, 126, 12, 16, c);
+                text(display, &shown.fmt_value(p), KM_TX + 18, 140, &FONT_10X20, c);
+            }
+            _ => text(display, "--", KM_TX, 140, &FONT_10X20, DIM),
+        }
+    }
+    if changed(4) {
+        fill(display, KM_X, 148, SCREEN_W - KM_X, 40, Rgb565::BLACK);
+        text(display, &status_line.0, KM_TX, 162, &FONT_8X13, status_line.1);
+        if st.wave {
+            text(display, "P/S WAVE (EEW)", KM_TX, 182, &FONT_8X13, Rgb565::RED);
+        }
+    }
+    if changed(5) {
+        fill(display, KM_X, KM_BAR_Y - 2, SCREEN_W - KM_X, 52, Rgb565::BLACK);
+        for i in 0..KM_BAR_W {
+            let c = rgb(crate::kmoni_img::p_to_rgb(i as f32 / (KM_BAR_W - 1) as f32));
+            fill(display, KM_BAR_X + i, KM_BAR_Y, 1, KM_BAR_H, c);
+        }
+        for &(p, label) in shown.ticks {
+            let x = KM_BAR_X + (p * (KM_BAR_W - 1) as f32).round() as i32;
+            fill(display, x, KM_BAR_Y + KM_BAR_H, 1, 3, Rgb565::WHITE);
+            let w = label.len() as i32 * 6;
+            let lx = (x - w / 2).clamp(KM_BAR_X - 2, SCREEN_W - 2 - w);
+            text(display, label, lx, KM_BAR_Y + KM_BAR_H + 14, &FONT_6X12, Rgb565::WHITE);
+        }
+        let unit = if shown.unit.is_empty() { "JMA intensity" } else { shown.unit };
+        text(display, unit, KM_BAR_X, KM_BAR_Y + KM_BAR_H + 30, &FONT_6X12, DIM);
+    }
+    *prev_slots = sigs;
 }
 
 // ─── Info page ───────────────────────────────────────────────────────────

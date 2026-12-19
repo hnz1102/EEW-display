@@ -17,6 +17,8 @@ pub mod display;
 mod btn_ctrl;
 mod boot_log;
 mod map_display;
+mod kmoni;
+mod kmoni_img;
 mod quake;
 mod health;
 mod place;
@@ -172,6 +174,8 @@ fn main() {
             peripherals.pins.gpio9,
             peripherals.pins.gpio18,
         );
+        // 強震モニタ page worker: idle until that page is shown.
+        kmoni::start_worker();
         // Start on the map
         display::set_page(display::PAGE_MAP);
         info!("Display enabled — default page: MAP");

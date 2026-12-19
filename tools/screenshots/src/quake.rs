@@ -85,3 +85,16 @@ pub fn set_selection(i: usize) { SEL.store(i, Ordering::Relaxed); }
 pub fn set_focus(f: Option<(f64, f64)>) { *FOCUS.lock().unwrap() = f; }
 pub fn set_new_quake(q: Option<Quake>) { *NEWQ.lock().unwrap() = q; }
 pub fn set_eew(e: Option<Eew>) { *EEW.lock().unwrap() = e; }
+
+/// 震度速報 (intensity known, epicenter pending). The samples show none.
+#[derive(Clone, Debug)]
+pub struct Prompt {
+    pub time:      String,
+    pub max_scale: i32,
+    pub areas:     Vec<String>,
+    pub n_areas:   usize,
+}
+impl Prompt {
+    pub fn intensity(&self) -> &'static str { scale_str(self.max_scale) }
+}
+pub fn prompt() -> Option<Prompt> { None }
